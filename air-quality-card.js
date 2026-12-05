@@ -44,6 +44,7 @@ function layoutFlags(config) {
 const GRAPH_HOURS   = 24;
 const GRAPH_BUCKETS = 24;   // one averaged point per hour, smoothed into a curve
 const GRAPH_PAD     = 3;    // keep the line off the top and bottom edges
+const SERIES_XS     = seriesXs(GRAPH_BUCKETS);
 
 // Every entity that gets a graph: each tile's entity plus temperature/humidity.
 // Sorted so the subscription key only changes when the set of entities does.
@@ -105,6 +106,32 @@ function bucketSeries(states, start, end, n) {
   return sum.map((s, b) => (cover[b] > 0 ? s / cover[b] : null));
 }
 
+// The numeric value in effect at time t (the last state at or before t), or
+// null if there is none or it isn't a number (unavailable, unknown).
+function valueAt(states, t) {
+  let v = null;
+  for (const st of states || []) {
+    if (st.lu > t) break;
+    const n = parseFloat(st.s);
+    v = Number.isFinite(n) ? n : null;
+  }
+  return v;
+}
+
+// What a graph draws: the value 24 hours ago at the left edge, each hourly
+// average at the middle of its hour, and the latest value at "now". Without
+// the end point the right edge would show the last hour's average, which can
+// be a different colour from the tile's current reading. Pairs with
+// seriesXs(n) for the x positions.
+function graphSeries(states, start, end, n) {
+  return [valueAt(states, start), ...bucketSeries(states, start, end, n), valueAt(states, end)];
+}
+
+// x positions (0 to 1) for graphSeries: edges at 0 and 1, buckets at their middle.
+function seriesXs(n) {
+  return [0, ...Array.from({ length: n }, (_, i) => (i + 0.5) / n), 1];
+}
+
 // Min/max of the non-null values. A flat line has no range, so it's widened:
 // a flat zero sits on the bottom edge (it reads as "nothing", which is true),
 // any other flat value sits mid-height.
@@ -149,13 +176,15 @@ function monotonePath(pts) {
 
 // Line and filled-area paths for a series in a width × height box. Each run of
 // non-null values becomes its own sub-path, so offline periods show as gaps.
-function graphPaths(values, width, height, range = seriesRange(values), pad = GRAPH_PAD) {
+// xs (optional) gives each value's x position from 0 to 1; without it the
+// values are spread evenly.
+function graphPaths(values, width, height, range = seriesRange(values), pad = GRAPH_PAD, xs = null) {
   if (!range) return { line: '', area: '' };
   const n = values.length, runs = [];
   let run = [];
   values.forEach((v, i) => {
     if (v === null || !Number.isFinite(v)) { if (run.length) runs.push(run); run = []; return; }
-    run.push({ x: n > 1 ? (i / (n - 1)) * width : width / 2, y: valueToY(v, range.lo, range.hi, height, pad) });
+    run.push({ x: xs ? xs[i] * width : n > 1 ? (i / (n - 1)) * width : width / 2, y: valueToY(v, range.lo, range.hi, height, pad) });
   });
   if (run.length) runs.push(run);
   const lines = runs.map(monotonePath);
@@ -613,9 +642,17 @@ class AirQualityCard extends LitElement {
     const end = Date.now() / 1000, start = end - GRAPH_HOURS * 3600;
     const series = {};
     for (const [id, states] of Object.entries(this._history || {})) {
-      series[id] = bucketSeries(states, start, end, GRAPH_BUCKETS);
+      series[id] = graphSeries(states, start, end, GRAPH_BUCKETS);
     }
     this._series = series;
+  }
+
+  // The graph series with its "now" point set to the value the card is showing,
+  // so the end of the line always matches the reading above it.
+  _liveSeries(entityId) {
+    const values = entityId && this._series?.[entityId];
+    if (!values) return null;
+    return [...values.slice(0, -1), this._stateVal(entityId)];
   }
 
   _stateVal(entityId) {
@@ -650,11 +687,11 @@ class AirQualityCard extends LitElement {
   _renderTileGraph(t) {
     if (!this._historyLoaded) return '';
     const cfg = this._config;
-    const values = this._series?.[cfg[t.cfgKey]];
+    const values = this._liveSeries(cfg[t.cfgKey]);
     const range = values && seriesRange(values);
     if (!range) return html`<span class="graph-empty">—</span>`;
     const W = 100, H = 40;
-    const { line, area } = graphPaths(values, W, H, range);
+    const { line, area } = graphPaths(values, W, H, range, GRAPH_PAD, SERIES_XS);
     const def = THRESHOLDS[t.key];
     const p = palette(this._dark);
     const g = gradientStops(
@@ -676,11 +713,11 @@ class AirQualityCard extends LitElement {
     const cfg = this._config;
     const p = palette(this._dark);
     const W = 100, H = 80;
-    const tv = (cfg.temperature_entity && this._series?.[cfg.temperature_entity]) || [];
-    const hv = (cfg.humidity_entity && this._series?.[cfg.humidity_entity]) || [];
+    const tv = this._liveSeries(cfg.temperature_entity) || [];
+    const hv = this._liveSeries(cfg.humidity_entity) || [];
     const range = seriesRange([...tv, ...hv]);
-    const temp = tv.length ? graphPaths(tv, W, H, range) : { line: '', area: '' };
-    const hum  = hv.length ? graphPaths(hv, W, H, range) : { line: '', area: '' };
+    const temp = tv.length ? graphPaths(tv, W, H, range, GRAPH_PAD, SERIES_XS) : { line: '', area: '' };
+    const hum  = hv.length ? graphPaths(hv, W, H, range, GRAPH_PAD, SERIES_XS) : { line: '', area: '' };
     if (!temp.line && !hum.line) return '';
     return html`<svg class="graph" viewBox="0 0 100 80" preserveAspectRatio="none" aria-hidden="true"><path d="${hum.area}" fill="${p.humidity}" fill-opacity="0.2" stroke="none"/><path d="${temp.area}" fill="${p.temperature}" fill-opacity="0.2" stroke="none"/><path d="${hum.line}" fill="none" stroke="${p.humidity}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/><path d="${temp.line}" fill="none" stroke="${p.temperature}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   }
@@ -1142,6 +1179,6 @@ customElements.define('air-quality-card-editor', AirQualityCardEditor);
 // the browser ES-module context, so this is a no-op there.
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { watchedEntityIds, hassStatesChanged, layoutFlags,
-    graphEntityIds, mergeHistory, bucketSeries, seriesRange, valueToY, monotonePath, graphPaths, gradientStops,
+    graphEntityIds, mergeHistory, bucketSeries, valueAt, graphSeries, seriesXs, seriesRange, valueToY, monotonePath, graphPaths, gradientStops,
     GRAPH_HOURS, GRAPH_BUCKETS, GRAPH_PAD, scoreInfo, computeScore, tileStatus, sortedTiles, THRESHOLDS, SCORE_BANDS, AQI_BANDS, TILE_DEFS, CHEMICAL_NAMES, palette };
 }

@@ -6,6 +6,7 @@
 - **No more mini-graph-card dependency.** The temperature/humidity graph and the 24-hour tile graphs are now drawn by the card itself, from Home Assistant's history. They look the same as before (smooth line, soft fill, colour changing at your thresholds). If you installed mini-graph-card only for this card, you can remove it.
 - Temperature and humidity share one scale on the climate graph, as before.
 - Tile graph colours now use the same edges as the status label: green up to your Good threshold, amber up to Moderate, orange up to Poor, red above. Previously the colour blended and reached amber right at the Good threshold, so a reading labelled Good could be drawn amber or orange.
+- Graphs end on the current reading at "now", so the end of the line always matches the value on the tile. Each hourly average is drawn at the middle of its hour.
 
 ### Fixed
 - Tile graphs now update live. Previously they loaded once and never refreshed, so a dashboard left open showed an old graph.

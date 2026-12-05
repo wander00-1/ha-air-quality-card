@@ -10,7 +10,7 @@ const test   = require('node:test');
 const assert = require('node:assert/strict');
 
 const {
-  graphEntityIds, mergeHistory, bucketSeries, seriesRange, valueToY,
+  graphEntityIds, mergeHistory, bucketSeries, valueAt, graphSeries, seriesXs, seriesRange, valueToY,
   monotonePath, graphPaths, gradientStops, tileStatus,
 } = require('../air-quality-card.js');
 
@@ -117,6 +117,37 @@ test('bucketSeries: no history gives all nulls', () => {
 
 test('bucketSeries: a state exactly on a bucket boundary starts that bucket', () => {
   assert.deepEqual(bucketSeries([st(1, 0), st(2, 100)], 0, 200, 2), [1, 2]);
+});
+
+// ── valueAt / graphSeries / seriesXs ──────────────────────────────────────────
+
+test('valueAt: the last state at or before the time', () => {
+  const h = [st(5, 0), st(9, 100)];
+  assert.equal(valueAt(h, 50), 5);
+  assert.equal(valueAt(h, 100), 9);
+  assert.equal(valueAt(h, -1), null);
+  assert.equal(valueAt([st(5, 0), st('unavailable', 10)], 20), null);
+});
+
+test('graphSeries: ends on the latest value, not the last hour average', () => {
+  // above 150 for most of the last bucket, then down to 135: the average is
+  // over 150 (amber) but the end of the line must be 135, like the tile
+  const h = [st(160, 0), st(135, 380)];
+  const out = graphSeries(h, 0, 400, 4);
+  assert.ok(out[4] > 150, `last bucket ${out[4]}`);
+  assert.equal(out.at(-1), 135);
+  assert.equal(out[0], 160);
+  assert.equal(out.length, 6);
+});
+
+test('seriesXs: edges at 0 and 1, buckets at their middle', () => {
+  assert.deepEqual(seriesXs(4), [0, 0.125, 0.375, 0.625, 0.875, 1]);
+});
+
+test('graphPaths: uses the given x positions', () => {
+  const { line } = graphPaths([1, 2, 3], 100, 40, undefined, 3, [0, 0.9, 1]);
+  const xs = numbersIn(line).filter((_, i) => i % 2 === 0);
+  assert.ok(xs.includes(90), `${xs}`);
 });
 
 // ── seriesRange / valueToY ────────────────────────────────────────────────────
