@@ -105,13 +105,17 @@ function bucketSeries(states, start, end, n) {
   return sum.map((s, b) => (cover[b] > 0 ? s / cover[b] : null));
 }
 
-// Min/max of the non-null values, widened when the line is flat so it sits in
-// the middle instead of dividing by zero.
+// Min/max of the non-null values. A flat line has no range, so it's widened:
+// a flat zero sits on the bottom edge (it reads as "nothing", which is true),
+// any other flat value sits mid-height.
 function seriesRange(values) {
   const nums = values.filter(v => v !== null && Number.isFinite(v));
   if (!nums.length) return null;
   let lo = Math.min(...nums), hi = Math.max(...nums);
-  if (hi - lo < 1e-9) { const d = Math.abs(lo) * 0.1 || 1; lo -= d; hi += d; }
+  if (hi - lo < 1e-9) {
+    if (Math.abs(lo) < 1e-9) return { lo: 0, hi: 1 };
+    const d = Math.abs(lo) * 0.1; lo -= d; hi += d;
+  }
   return { lo, hi };
 }
 

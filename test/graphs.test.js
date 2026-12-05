@@ -125,10 +125,26 @@ test('seriesRange: min and max ignore gaps', () => {
   assert.deepEqual(seriesRange([3, null, 9, 5]), { lo: 3, hi: 9 });
 });
 
-test('seriesRange: a flat line is widened so it sits mid-height', () => {
-  const r = seriesRange([0, 0, 0]);
+test('seriesRange: a flat non-zero line is widened so it sits mid-height', () => {
+  const r = seriesRange([5, 5, 5]);
   assert.ok(r.hi > r.lo);
-  assert.equal(valueToY(0, r.lo, r.hi, 40, 0), 20);
+  assert.equal(valueToY(5, r.lo, r.hi, 40, 0), 20);
+});
+
+test('seriesRange: a flat zero line sits on the bottom edge, not mid-height', () => {
+  const r = seriesRange([0, 0, 0]);
+  assert.equal(valueToY(0, r.lo, r.hi, 40, 3), 37);   // bottom, inside the padding
+});
+
+test('graphPaths: a flat zero has a fill no taller than the bottom padding', () => {
+  const { area } = graphPaths([0, 0, 0, 0], 100, 40);
+  const ys = numbersIn(area).filter((_, i) => i % 2 === 1);
+  assert.ok(Math.min(...ys) >= 37, `fill reaches y=${Math.min(...ys)}`);
+});
+
+test('graphPaths: a flat negative value still sits mid-height', () => {
+  const r = seriesRange([-4, -4]);
+  assert.equal(Math.round(valueToY(-4, r.lo, r.hi, 40, 0) * 1e6) / 1e6, 20);
 });
 
 test('seriesRange: all gaps gives null', () => {
