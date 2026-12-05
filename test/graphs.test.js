@@ -11,7 +11,7 @@ const assert = require('node:assert/strict');
 
 const {
   graphEntityIds, mergeHistory, bucketSeries, seriesRange, valueToY,
-  monotonePath, graphPaths, gradientStops,
+  monotonePath, graphPaths, gradientStops, tileStatus,
 } = require('../air-quality-card.js');
 
 const st = (s, lu) => ({ s: String(s), lu });
@@ -209,12 +209,43 @@ test('graphPaths: output contains no NaN', () => {
 
 const COLORS = ['good', 'moderate', 'poor', 'bad'];
 
-test('gradientStops: Good at 0, Moderate at t1, Poor at t2, Bad at t3 (as mini-graph-card had it)', () => {
+// The colour at a value, the way SVG reads the stops: the last stop at or
+// below the offset wins on a hard edge, and past the end the last colour pads.
+function colourAt(g, v) {
+  const off = (v - g.from) / (g.to - g.from);
+  let c = g.stops[0].color;
+  for (const s of g.stops) if (s.offset <= off + 1e-9) c = s.color;
+  return c;
+}
+
+test('gradientStops: solid bands with hard edges at t1, t2 and t3', () => {
   const g = gradientStops(12, 35, 55, COLORS);
   assert.equal(g.from, 0);
   assert.equal(g.to, 55);
-  assert.deepEqual(g.stops.map(s => s.color), COLORS);
-  assert.deepEqual(g.stops.map(s => s.offset), [0, 0.22, 0.64, 1]);
+  assert.deepEqual(g.stops.map(s => s.color), ['good', 'good', 'moderate', 'moderate', 'poor', 'poor', 'bad']);
+  assert.deepEqual(g.stops.map(s => s.offset), [0, 0.22, 0.22, 0.64, 0.64, 1, 1]);
+});
+
+test('gradientStops: graph colour matches the tile status label at every value', () => {
+  // VOC defaults: 142 is Good on the tile, so the graph must be green there too
+  const cases = [[12, 35, 55], [150, 250, 400], [800, 1000, 1500]];
+  for (const [t1, t2, t3] of cases) {
+    const g = gradientStops(t1, t2, t3, COLORS);
+    const cfg = { voc_t1: t1, voc_t2: t2, voc_t3: t3 };
+    for (let i = 0; i <= 40; i++) {
+      const v = Math.round((t3 * 1.3 * i) / 40);
+      // tileStatus puts a value exactly on a threshold in the lower band; the
+      // graph switches colour at the edge, so compare just inside each band
+      if ([t1, t2, t3].includes(v)) continue;
+      assert.equal(colourAt(g, v), COLORS[tileStatus('voc', v, cfg).idx], `value ${v} with ${t1}/${t2}/${t3}`);
+    }
+  }
+});
+
+test('gradientStops: always 7 stops so the SVG template keeps its shape', () => {
+  for (const args of [[12, 35, 55], [5, null, 20], [0, 0, 0], [-10, 0, 10]]) {
+    assert.equal(gradientStops(...args, COLORS).stops.length, 7, `${args}`);
+  }
 });
 
 test('gradientStops: offsets never go backwards for misordered thresholds', () => {
@@ -225,7 +256,7 @@ test('gradientStops: offsets never go backwards for misordered thresholds', () =
 test('gradientStops: negative thresholds start the span below zero', () => {
   const g = gradientStops(-10, 0, 10, COLORS);
   assert.equal(g.from, -10);
-  assert.deepEqual(g.stops.map(s => s.offset), [0, 0, 0.5, 1]);
+  assert.deepEqual(g.stops.map(s => s.offset), [0, 0, 0, 0.5, 0.5, 1, 1]);
 });
 
 test('gradientStops: a missing threshold gives a single colour', () => {

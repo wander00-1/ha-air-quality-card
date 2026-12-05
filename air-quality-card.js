@@ -167,22 +167,27 @@ function graphPaths(values, width, height, range = seriesRange(values), pad = GR
   return { line: lines.join(''), area: areas.join('') };
 }
 
-// Colour stops for a tile graph, matching the old mini-graph-card setup: the
-// colour is Good at 0, Moderate at t1, Poor at t2 and Bad at t3, blending
-// smoothly in between. Returned in value terms (`from`/`to`); offsets 0–1 run
-// along that span. With any threshold missing the line is a single colour.
+// Colour stops for a tile graph. The colour bands use the same edges as the
+// tile's status label: Good up to t1, Moderate up to t2, Poor up to t3, Bad
+// above (the gradient pads the last colour past t3). Each band is a solid
+// colour with a hard edge, so the line is never a different colour from the
+// label it is showing. Returned in value terms (`from`/`to`); offsets 0-1 run
+// along that span. Always 7 stops, so the SVG template stays a fixed shape.
+// With any threshold missing the line is a single colour.
 function gradientStops(t1, t2, t3, colors) {
-  if ([t1, t2, t3].some(t => t === null || t === undefined || !Number.isFinite(+t))) {
-    return { from: 0, to: 1, stops: colors.map((_, i) => ({ offset: i / 3, color: colors[0] })) };
-  }
-  const values = [Math.min(0, +t1), +t1, +t2, +t3];
-  const from = values[0], to = Math.max(...values);
-  if (to - from < 1e-9) return { from, to: from + 1, stops: colors.map((_, i) => ({ offset: i / 3, color: colors[0] })) };
+  const solid = (from, to) => ({ from, to, stops: Array.from({ length: 7 }, (_, i) => ({ offset: r2(i / 6), color: colors[0] })) });
+  if ([t1, t2, t3].some(t => t === null || t === undefined || t === '' || !Number.isFinite(+t))) return solid(0, 1);
+  const edges = [Math.min(0, +t1), +t1, +t2, +t3];
+  const from = edges[0], to = Math.max(...edges);
+  if (to - from < 1e-9) return solid(from, from + 1);
   let prev = 0;
-  const stops = values.map((v, i) => {
-    prev = Math.max(prev, (v - from) / (to - from));   // offsets must not go backwards
-    return { offset: r2(prev), color: colors[i] };
-  });
+  const at = v => (prev = Math.max(prev, r2((v - from) / (to - from))));   // offsets must not go backwards
+  const stops = [
+    { offset: at(edges[0]), color: colors[0] },
+    { offset: at(edges[1]), color: colors[0] }, { offset: prev, color: colors[1] },
+    { offset: at(edges[2]), color: colors[1] }, { offset: prev, color: colors[2] },
+    { offset: at(edges[3]), color: colors[2] }, { offset: prev, color: colors[3] },
+  ];
   return { from, to, stops };
 }
 
@@ -660,8 +665,8 @@ class AirQualityCard extends LitElement {
     );
     const id = `aqc-${this._uid}-${t.key}`;
     const y1 = r2(valueToY(g.from, range.lo, range.hi, H)), y2 = r2(valueToY(g.to, range.lo, range.hi, H));
-    const [s0, s1, s2, s3] = g.stops;
-    return html`<svg class="graph" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${y1}" y2="${y2}"><stop offset="${s0.offset}" stop-color="${s0.color}"/><stop offset="${s1.offset}" stop-color="${s1.color}"/><stop offset="${s2.offset}" stop-color="${s2.color}"/><stop offset="${s3.offset}" stop-color="${s3.color}"/></linearGradient></defs><path d="${area}" fill="url(#${id})" fill-opacity="0.2" stroke="none"/><path d="${line}" fill="none" stroke="url(#${id})" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+    const [s0, s1, s2, s3, s4, s5, s6] = g.stops;
+    return html`<svg class="graph" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${y1}" y2="${y2}"><stop offset="${s0.offset}" stop-color="${s0.color}"/><stop offset="${s1.offset}" stop-color="${s1.color}"/><stop offset="${s2.offset}" stop-color="${s2.color}"/><stop offset="${s3.offset}" stop-color="${s3.color}"/><stop offset="${s4.offset}" stop-color="${s4.color}"/><stop offset="${s5.offset}" stop-color="${s5.color}"/><stop offset="${s6.offset}" stop-color="${s6.color}"/></linearGradient></defs><path d="${area}" fill="url(#${id})" fill-opacity="0.2" stroke="none"/><path d="${line}" fill="none" stroke="url(#${id})" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   }
 
   // Temperature and humidity share one scale, as they did with mini-graph-card,
