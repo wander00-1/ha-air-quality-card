@@ -1,0 +1,225 @@
+'use strict';
+
+// Tests for the built-in graph helpers that replace mini-graph-card. History
+// comes from HA's `history/stream` with minimal_response: { s: state, lu: epoch
+// seconds }. These cover the data handling (merge, purge, time-weighted
+// buckets, gaps) and the drawing maths (bounds, no overshoot, threshold
+// colours), which is where a graph can quietly show the wrong thing.
+
+const test   = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  graphEntityIds, mergeHistory, bucketSeries, seriesRange, valueToY,
+  monotonePath, graphPaths, gradientStops,
+} = require('../air-quality-card.js');
+
+const st = (s, lu) => ({ s: String(s), lu });
+const numbersIn = d => (d.match(/-?\d+(\.\d+)?/g) || []).map(Number);
+
+// ── graphEntityIds ────────────────────────────────────────────────────────────
+
+test('graphEntityIds: tiles plus temperature and humidity, sorted and unique', () => {
+  const cfg = {
+    pm25_entity: 'sensor.pm25', co2_entity: 'sensor.co2',
+    temperature_entity: 'sensor.temp', humidity_entity: 'sensor.hum',
+    tile_order: ['co2', 'pm25'],
+  };
+  assert.deepEqual(graphEntityIds(cfg), ['sensor.co2', 'sensor.hum', 'sensor.pm25', 'sensor.temp']);
+});
+
+test('graphEntityIds: includes custom tiles, skips empty and duplicate entities', () => {
+  const cfg = {
+    pm25_entity: 'sensor.shared', custom_1_entity: 'sensor.shared',
+    temperature_entity: '', tile_order: ['pm25', 'custom_1'],
+  };
+  assert.deepEqual(graphEntityIds(cfg), ['sensor.shared']);
+});
+
+test('graphEntityIds: AQI entity alone is not graphed', () => {
+  assert.deepEqual(graphEntityIds({ aqi_entity: 'sensor.aqi' }), []);
+});
+
+// ── mergeHistory ──────────────────────────────────────────────────────────────
+
+test('mergeHistory: first message becomes the history', () => {
+  const msg = { states: { 'sensor.a': [st(1, 100), st(2, 200)] } };
+  assert.deepEqual(mergeHistory({}, msg, 0), msg.states);
+});
+
+test('mergeHistory: later messages append new states', () => {
+  const h = { 'sensor.a': [st(1, 100)] };
+  const out = mergeHistory(h, { states: { 'sensor.a': [st(2, 200)] } }, 0);
+  assert.deepEqual(out['sensor.a'], [st(1, 100), st(2, 200)]);
+});
+
+test('mergeHistory: empty message leaves history unchanged', () => {
+  const h = { 'sensor.a': [st(1, 100)] };
+  assert.equal(mergeHistory(h, { states: {} }, 0), h);
+});
+
+test('mergeHistory: out-of-order states are sorted', () => {
+  const h = { 'sensor.a': [st(1, 100), st(3, 300)] };
+  const out = mergeHistory(h, { states: { 'sensor.a': [st(2, 200)] } }, 0);
+  assert.deepEqual(out['sensor.a'].map(s => s.lu), [100, 200, 300]);
+});
+
+test('mergeHistory: purges old states but keeps the value current at the cutoff', () => {
+  const h = { 'sensor.a': [st(1, 100), st(5, 200), st(9, 400)] };
+  const out = mergeHistory(h, { states: { 'sensor.a': [st(7, 500)] } }, 300);
+  // 5 was the value at time 300, so it moves to the cutoff; 1 is dropped
+  assert.deepEqual(out['sensor.a'], [st(5, 300), st(9, 400), st(7, 500)]);
+});
+
+test('mergeHistory: does not mutate its inputs', () => {
+  const h = { 'sensor.a': [st(1, 100), st(9, 400)] };
+  const before = JSON.stringify(h);
+  mergeHistory(h, { states: { 'sensor.a': [st(7, 500)] } }, 300);
+  assert.equal(JSON.stringify(h), before);
+});
+
+test('mergeHistory: a new entity in a later message is added', () => {
+  const out = mergeHistory({ 'sensor.a': [st(1, 100)] }, { states: { 'sensor.b': [st(4, 150)] } }, 0);
+  assert.deepEqual(Object.keys(out).sort(), ['sensor.a', 'sensor.b']);
+});
+
+// ── bucketSeries ──────────────────────────────────────────────────────────────
+
+test('bucketSeries: a constant value fills every bucket', () => {
+  assert.deepEqual(bucketSeries([st(10, 0)], 0, 400, 4), [10, 10, 10, 10]);
+});
+
+test('bucketSeries: values are weighted by how long they lasted', () => {
+  // bucket 0 is 0–100: value 10 for 25s, then 20 for 75s → 17.5
+  const out = bucketSeries([st(10, 0), st(20, 25)], 0, 200, 2);
+  assert.equal(out[0], 17.5);
+  assert.equal(out[1], 20);
+});
+
+test('bucketSeries: a state from before the window counts from the window start', () => {
+  assert.deepEqual(bucketSeries([st(8, -5000)], 0, 200, 2), [8, 8]);
+});
+
+test('bucketSeries: unavailable periods become gaps (null), not zero', () => {
+  const out = bucketSeries([st(10, 0), st('unavailable', 100), st(30, 300)], 0, 400, 4);
+  assert.deepEqual(out, [10, null, null, 30]);
+});
+
+test('bucketSeries: unavailable time is excluded from a partly covered bucket', () => {
+  // bucket 0: value 10 for 50s, unavailable for 50s → mean is 10, not 5
+  assert.deepEqual(bucketSeries([st(10, 0), st('unknown', 50)], 0, 100, 1), [10]);
+});
+
+test('bucketSeries: no history gives all nulls', () => {
+  assert.deepEqual(bucketSeries([], 0, 100, 3), [null, null, null]);
+  assert.deepEqual(bucketSeries(undefined, 0, 100, 2), [null, null]);
+});
+
+test('bucketSeries: a state exactly on a bucket boundary starts that bucket', () => {
+  assert.deepEqual(bucketSeries([st(1, 0), st(2, 100)], 0, 200, 2), [1, 2]);
+});
+
+// ── seriesRange / valueToY ────────────────────────────────────────────────────
+
+test('seriesRange: min and max ignore gaps', () => {
+  assert.deepEqual(seriesRange([3, null, 9, 5]), { lo: 3, hi: 9 });
+});
+
+test('seriesRange: a flat line is widened so it sits mid-height', () => {
+  const r = seriesRange([0, 0, 0]);
+  assert.ok(r.hi > r.lo);
+  assert.equal(valueToY(0, r.lo, r.hi, 40, 0), 20);
+});
+
+test('seriesRange: all gaps gives null', () => {
+  assert.equal(seriesRange([null, null]), null);
+});
+
+test('valueToY: min maps to the bottom, max to the top, inside the padding', () => {
+  assert.equal(valueToY(0, 0, 10, 40, 3), 37);
+  assert.equal(valueToY(10, 0, 10, 40, 3), 3);
+});
+
+// ── monotonePath / graphPaths ─────────────────────────────────────────────────
+
+test('monotonePath: control points never overshoot the data range', () => {
+  const pts = [0, 10, 0, 10, 10, 2, 9].map((y, i) => ({ x: i * 10, y }));
+  const ys = numbersIn(monotonePath(pts)).filter((_, i) => i % 2 === 1);
+  assert.ok(Math.min(...ys) >= 0 && Math.max(...ys) <= 10, `y values out of range: ${ys}`);
+});
+
+test('monotonePath: a single point draws a short visible line', () => {
+  assert.match(monotonePath([{ x: 50, y: 20 }]), /^M49\.5,20H50\.5$/);
+});
+
+test('graphPaths: line spans the full width', () => {
+  const { line } = graphPaths([1, 2, 3, 4], 100, 40);
+  const xs = numbersIn(line).filter((_, i) => i % 2 === 0);
+  assert.equal(Math.min(...xs), 0);
+  assert.equal(Math.max(...xs), 100);
+});
+
+test('graphPaths: every y stays inside the box', () => {
+  const { line, area } = graphPaths([0, 50, 3, 80, 80, 1, 60], 100, 40);
+  for (const d of [line, area]) {
+    const ys = numbersIn(d.replace(/[HL]\d+(\.\d+)?,/g, m => m)).filter((_, i) => i % 2 === 1);
+    assert.ok(ys.every(y => y >= 0 && y <= 40), `out of box: ${d}`);
+  }
+});
+
+test('graphPaths: a gap splits the line into separate sub-paths', () => {
+  const { line, area } = graphPaths([1, 2, null, 3, 4], 100, 40);
+  assert.equal((line.match(/M/g) || []).length, 2);
+  assert.equal((area.match(/Z/g) || []).length, 2);
+});
+
+test('graphPaths: the area closes down to the bottom edge', () => {
+  const { area } = graphPaths([1, 2, 3], 100, 40);
+  assert.match(area, /L100,40L0,40Z$/);
+});
+
+test('graphPaths: no data gives empty paths', () => {
+  assert.deepEqual(graphPaths([null, null], 100, 40), { line: '', area: '' });
+});
+
+test('graphPaths: output contains no NaN', () => {
+  for (const values of [[5], [0, 0, 0], [null, 7, null], [-3, -3, 4]]) {
+    const { line, area } = graphPaths(values, 100, 40);
+    assert.doesNotMatch(line + area, /NaN|Infinity/);
+  }
+});
+
+// ── gradientStops ─────────────────────────────────────────────────────────────
+
+const COLORS = ['good', 'moderate', 'poor', 'bad'];
+
+test('gradientStops: Good at 0, Moderate at t1, Poor at t2, Bad at t3 (as mini-graph-card had it)', () => {
+  const g = gradientStops(12, 35, 55, COLORS);
+  assert.equal(g.from, 0);
+  assert.equal(g.to, 55);
+  assert.deepEqual(g.stops.map(s => s.color), COLORS);
+  assert.deepEqual(g.stops.map(s => s.offset), [0, 0.22, 0.64, 1]);
+});
+
+test('gradientStops: offsets never go backwards for misordered thresholds', () => {
+  const offsets = gradientStops(50, 20, 80, COLORS).stops.map(s => s.offset);
+  for (let i = 1; i < offsets.length; i++) assert.ok(offsets[i] >= offsets[i - 1], `${offsets}`);
+});
+
+test('gradientStops: negative thresholds start the span below zero', () => {
+  const g = gradientStops(-10, 0, 10, COLORS);
+  assert.equal(g.from, -10);
+  assert.deepEqual(g.stops.map(s => s.offset), [0, 0, 0.5, 1]);
+});
+
+test('gradientStops: a missing threshold gives a single colour', () => {
+  const g = gradientStops(5, null, 20, COLORS);
+  assert.ok(g.stops.every(s => s.color === 'good'));
+});
+
+test('gradientStops: YAML string thresholds work like numbers', () => {
+  assert.deepEqual(
+    gradientStops('12', '35', '55', COLORS).stops.map(s => s.offset),
+    gradientStops(12, 35, 55, COLORS).stops.map(s => s.offset),
+  );
+});

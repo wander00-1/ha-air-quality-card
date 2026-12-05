@@ -31,7 +31,7 @@ Every part of the card is yours to shape. Pick which pollutants appear and in wh
 
 ### Works with any sensor
 
-There are no hardcoded entities, so it works with any sensor integration. A sensor that goes offline shows as Unavailable rather than a stale reading. The graphs need [mini-graph-card](https://github.com/kalkih/mini-graph-card) (see [Dependencies](#dependencies)).
+There are no hardcoded entities, so it works with any sensor integration. A sensor that goes offline shows as Unavailable rather than a stale reading, and as a gap in its graph. Nothing else to install: the graphs are built in, drawn from Home Assistant's own history and updated live.
 
 ## Installation
 
@@ -55,13 +55,9 @@ url: /local/air-quality-card.js
 type: module
 ```
 
-## Dependencies
+### Graphs and history
 
-Install [mini-graph-card](https://github.com/kalkih/mini-graph-card) from the Marketplace (or HACS on 2026.10 or older). It powers two features:
-- The temperature and humidity trend graph (climate section)
-- The 24-hour history graphs shown when tiles are flipped
-
-The card renders without it — the climate graph slot and tile history backs will be empty.
+The 24-hour graphs need no extra cards. They come from Home Assistant's recorder, so a sensor excluded from the recorder has no graph and its tile shows "—" when flipped. If you installed mini-graph-card only for this card, you can remove it.
 
 ## Configuration
 
@@ -247,6 +243,7 @@ Default thresholds (all configurable per card in the visual editor):
 - [x] **v1.2** — 24-hour tile history flip; threshold-coloured graph line; `tile_default` setting; unavailable-sensor graceful fallback
 - [x] **v1.3** — Configurable AQI gauge scale; temperature and custom tile units read from entity attributes
 - [x] **v1.4** — Option to hide the AQI gauge for a tiles-only layout
+- [x] **v1.5** — Built-in graphs; mini-graph-card no longer needed
 
 ## Credits
 

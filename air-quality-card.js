@@ -36,6 +36,152 @@ function layoutFlags(config) {
   };
 }
 
+// ── Built-in graphs (replace mini-graph-card) ────────────────────────────────
+// History arrives from HA's `history/stream` websocket subscription, the same
+// one HA's own sensor card uses. With minimal_response each state is
+// { s: state, lu: last_updated (epoch seconds), lc?: last_changed }.
+
+const GRAPH_HOURS   = 24;
+const GRAPH_BUCKETS = 24;   // one averaged point per hour, smoothed into a curve
+const GRAPH_PAD     = 3;    // keep the line off the top and bottom edges
+
+// Every entity that gets a graph: each tile's entity plus temperature/humidity.
+// Sorted so the subscription key only changes when the set of entities does.
+function graphEntityIds(config) {
+  const c = config || {};
+  const ids = sortedTiles(c).map(t => c[t.cfgKey]);
+  ids.push(c.temperature_entity, c.humidity_entity);
+  return [...new Set(ids.filter(id => typeof id === 'string' && id))].sort();
+}
+
+// Merge one stream message into the combined history, mirroring HA frontend's
+// HistoryStream.processMessage: the first message is the 24h backfill, later
+// ones carry new states. States older than the cutoff are dropped, but the last
+// expired one is kept and moved to the cutoff so the line starts at the window
+// edge with the value that was current then. Never mutates its inputs.
+function mergeHistory(combined, message, purgeBefore) {
+  const incoming = message?.states || {};
+  if (!combined || !Object.keys(combined).length) return { ...incoming };
+  if (!Object.keys(incoming).length) return combined;
+  const out = {};
+  for (const id of new Set([...Object.keys(combined), ...Object.keys(incoming)])) {
+    let states = [...(combined[id] || []), ...(incoming[id] || [])];
+    if (combined[id]?.length && incoming[id]?.length && incoming[id][0].lu < combined[id][combined[id].length - 1].lu) {
+      states.sort((a, b) => a.lu - b.lu);
+    }
+    if (purgeBefore != null && combined[id]) {
+      const kept = states.filter(s => s.lu >= purgeBefore);
+      const expired = states.filter(s => s.lu < purgeBefore);
+      if (expired.length && !(kept.length && kept[0].lu === purgeBefore)) {
+        kept.unshift({ s: expired[expired.length - 1].s, lu: purgeBefore });
+      }
+      states = kept;
+    }
+    out[id] = states;
+  }
+  return out;
+}
+
+// Average a step-function history into n buckets between start and end (epoch
+// seconds). Each state holds until the next one, so values are weighted by how
+// long they lasted. Non-numeric states (unavailable, unknown) leave gaps; a
+// bucket with no numeric time at all is null.
+function bucketSeries(states, start, end, n) {
+  const width = (end - start) / n;
+  const sum = new Array(n).fill(0), cover = new Array(n).fill(0);
+  if (!(width > 0) || !Array.isArray(states)) return new Array(n).fill(null);
+  for (let i = 0; i < states.length; i++) {
+    const v = parseFloat(states[i].s);
+    if (!Number.isFinite(v)) continue;
+    let t0 = Math.max(states[i].lu, start);
+    const t1 = Math.min(i + 1 < states.length ? states[i + 1].lu : end, end);
+    let b = Math.floor((t0 - start) / width);
+    while (t0 < t1 && b < n) {
+      const seg = Math.min(t1, start + (b + 1) * width) - t0;
+      if (seg > 0) { sum[b] += v * seg; cover[b] += seg; t0 += seg; }
+      b++;
+    }
+  }
+  return sum.map((s, b) => (cover[b] > 0 ? s / cover[b] : null));
+}
+
+// Min/max of the non-null values, widened when the line is flat so it sits in
+// the middle instead of dividing by zero.
+function seriesRange(values) {
+  const nums = values.filter(v => v !== null && Number.isFinite(v));
+  if (!nums.length) return null;
+  let lo = Math.min(...nums), hi = Math.max(...nums);
+  if (hi - lo < 1e-9) { const d = Math.abs(lo) * 0.1 || 1; lo -= d; hi += d; }
+  return { lo, hi };
+}
+
+function valueToY(v, lo, hi, height, pad = GRAPH_PAD) {
+  return height - pad - ((v - lo) / (hi - lo)) * (height - 2 * pad);
+}
+
+const r2 = v => Math.round(v * 100) / 100;
+
+// Smooth path through points using monotone cubic interpolation
+// (Fritsch–Carlson), so the curve never overshoots the data: no dips below
+// zero or bumps above a peak that never happened.
+function monotonePath(pts) {
+  if (pts.length === 1) return `M${r2(pts[0].x - 0.5)},${r2(pts[0].y)}H${r2(pts[0].x + 0.5)}`;
+  const n = pts.length, m = [], t = new Array(n);
+  for (let k = 0; k < n - 1; k++) m.push((pts[k + 1].y - pts[k].y) / (pts[k + 1].x - pts[k].x));
+  t[0] = m[0]; t[n - 1] = m[n - 2];
+  for (let k = 1; k < n - 1; k++) t[k] = m[k - 1] * m[k] <= 0 ? 0 : (m[k - 1] + m[k]) / 2;
+  for (let k = 0; k < n - 1; k++) {
+    if (m[k] === 0) { t[k] = 0; t[k + 1] = 0; continue; }
+    const a = t[k] / m[k], b = t[k + 1] / m[k], s = a * a + b * b;
+    if (s > 9) { const tau = 3 / Math.sqrt(s); t[k] = tau * a * m[k]; t[k + 1] = tau * b * m[k]; }
+  }
+  let d = `M${r2(pts[0].x)},${r2(pts[0].y)}`;
+  for (let k = 0; k < n - 1; k++) {
+    const dx = (pts[k + 1].x - pts[k].x) / 3;
+    d += `C${r2(pts[k].x + dx)},${r2(pts[k].y + t[k] * dx)},${r2(pts[k + 1].x - dx)},${r2(pts[k + 1].y - t[k + 1] * dx)},${r2(pts[k + 1].x)},${r2(pts[k + 1].y)}`;
+  }
+  return d;
+}
+
+// Line and filled-area paths for a series in a width × height box. Each run of
+// non-null values becomes its own sub-path, so offline periods show as gaps.
+function graphPaths(values, width, height, range = seriesRange(values), pad = GRAPH_PAD) {
+  if (!range) return { line: '', area: '' };
+  const n = values.length, runs = [];
+  let run = [];
+  values.forEach((v, i) => {
+    if (v === null || !Number.isFinite(v)) { if (run.length) runs.push(run); run = []; return; }
+    run.push({ x: n > 1 ? (i / (n - 1)) * width : width / 2, y: valueToY(v, range.lo, range.hi, height, pad) });
+  });
+  if (run.length) runs.push(run);
+  const lines = runs.map(monotonePath);
+  const areas = runs.map((pts, i) => {
+    const x0 = r2(pts.length > 1 ? pts[0].x : pts[0].x - 0.5);
+    const x1 = r2(pts.length > 1 ? pts[pts.length - 1].x : pts[0].x + 0.5);
+    return `${lines[i]}L${x1},${height}L${x0},${height}Z`;
+  });
+  return { line: lines.join(''), area: areas.join('') };
+}
+
+// Colour stops for a tile graph, matching the old mini-graph-card setup: the
+// colour is Good at 0, Moderate at t1, Poor at t2 and Bad at t3, blending
+// smoothly in between. Returned in value terms (`from`/`to`); offsets 0–1 run
+// along that span. With any threshold missing the line is a single colour.
+function gradientStops(t1, t2, t3, colors) {
+  if ([t1, t2, t3].some(t => t === null || t === undefined || !Number.isFinite(+t))) {
+    return { from: 0, to: 1, stops: colors.map((_, i) => ({ offset: i / 3, color: colors[0] })) };
+  }
+  const values = [Math.min(0, +t1), +t1, +t2, +t3];
+  const from = values[0], to = Math.max(...values);
+  if (to - from < 1e-9) return { from, to: from + 1, stops: colors.map((_, i) => ({ offset: i / 3, color: colors[0] })) };
+  let prev = 0;
+  const stops = values.map((v, i) => {
+    prev = Math.max(prev, (v - from) / (to - from));   // offsets must not go backwards
+    return { offset: r2(prev), color: colors[i] };
+  });
+  return { from, to, stops };
+}
+
 // Browser bootstrap. Guarded so the file can be require()'d under Node for unit
 // testing without a DOM — in Node there is no window/customElements, so we skip
 // straight past registration and only the module-level exports are accessible.
@@ -222,13 +368,8 @@ const CARD_CSS = `
   .gauge-wrap { display: flex; flex-direction: column; align-items: center; flex-shrink: 0; }
   .score-label { margin-top: 4px; font-size: 13px; font-weight: 700; letter-spacing: 0.5px; }
   .right { flex: 1; min-width: 0; }
-  .graph-slot { width: 100%; }
-  .graph-slot mini-graph-card {
-    --ha-card-background: transparent;
-    --ha-card-box-shadow: none;
-    --ha-card-border-radius: 0;
-    display: block;
-  }
+  .graph-slot { width: 100%; height: 80px; margin-top: 6px; }
+  .graph { display: block; width: 100%; height: 100%; overflow: visible; }
   .tiles {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(72px, 100px));
@@ -267,22 +408,9 @@ const CARD_CSS = `
   }
   .tile.flipped .tile-back { opacity: 1; }
   .tile-back .tile-lbl { padding: 0 6px 2px; flex-shrink: 0; }
-  .mgc-wrap { flex: 1; min-height: 0; overflow: hidden; }
-  .mgc-wrap mini-graph-card {
-    --ha-card-background: transparent;
-    --ha-card-box-shadow: none;
-    --ha-card-border-radius: 0;
-    --ha-card-border-width: 0;
-    display: block;
-  }
-  .mgc-wrap:empty {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--secondary-text-color, #aaa);
-    font-size: 1.1em;
-  }
-  .mgc-wrap:empty::after { content: '—'; }
+  .graph-wrap { flex: 1; min-height: 0; overflow: hidden; display: flex; align-items: center; justify-content: center; padding: 0 2px; }
+  .graph-wrap .graph { height: 40px; }
+  .graph-empty { color: var(--secondary-text-color, #aaa); font-size: 1.1em; }
   .tile-time-axis {
     display: flex;
     justify-content: space-between;
@@ -333,19 +461,29 @@ const EDITOR_CSS = `
 
 // ── AirQualityCard ────────────────────────────────────────────────────────────
 
+let cardInstanceCount = 0;
+
 class AirQualityCard extends LitElement {
   static properties = {
-    _hass:        { attribute: false },
-    _config:      { attribute: false },
-    _dark:        { state: true },
+    _hass:           { attribute: false },
+    _config:         { attribute: false },
+    _dark:           { state: true },
+    _showHistory:    { state: true },
+    _series:         { state: true },
+    _historyLoaded:  { state: true },
   };
 
-  _showHistory = false;
-  _historyInitialized = false;
-
-  _setHistoryView(show) {
-    this._showHistory = show;
-    this.shadowRoot?.querySelectorAll('.tile').forEach(t => t.classList.toggle('flipped', show));
+  constructor() {
+    super();
+    this._uid = ++cardInstanceCount;   // gradient ids must be unique per card
+    this._showHistory = false;
+    this._historyInitialized = false;
+    this._history = {};
+    this._series = {};
+    this._historyLoaded = false;
+    this._histKey = null;
+    this._histToken = 0;
+    this._histUnsub = null;
   }
 
   static getConfigElement() {
@@ -368,7 +506,8 @@ class AirQualityCard extends LitElement {
     if (!config) return;
     this._config = config;
     this._showHistory = false;
-    this.shadowRoot?.querySelectorAll('.tile').forEach(t => t.classList.remove('flipped'));
+    this._historyInitialized = false;
+    this._ensureHistory();
   }
 
   set hass(hass) {
@@ -376,25 +515,98 @@ class AirQualityCard extends LitElement {
     const ids = watchedEntityIds(this._config);
     this._dark = !!hass.themes?.darkMode;
     if (hassStatesChanged(ids, hass, this._hass)) this._hass = hass;
-    // Only forward to the climate graph card — tile history mgcs get hass once on setup
-    this.shadowRoot?.querySelector('.graph-slot mini-graph-card') && (this.shadowRoot.querySelector('.graph-slot mini-graph-card').hass = hass);
+    this._conn = hass.connection;
+    this._ensureHistory();
   }
 
   getCardSize() { return 4; }
 
-  updated(changedProps) {
-    if (changedProps.has('_config') || changedProps.has('_dark')) {
-      this._setupMiniGraphCard();
-      this.shadowRoot?.querySelectorAll('.mgc-wrap[data-tile-key]').forEach(w => { w.innerHTML = ''; delete w.dataset.mgcEntity; delete w.dataset.mgcFailed; });
-      if (changedProps.has('_config')) this._historyInitialized = false;
-    }
-    if (changedProps.has('_config') || changedProps.has('_hass') || changedProps.has('_dark')) {
-      this._setupTileMiniGraphCards();
-    }
+  connectedCallback() {
+    super.connectedCallback();
+    this._ensureHistory();
+    // Slide the 24h window forward even when no sensor changes state.
+    this._tick = setInterval(() => this._recomputeSeries(), 5 * 60 * 1000);
+  }
+
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    clearInterval(this._tick);
+    this._unsubHistory();
+    this._histKey = null;
+    if (this._readyConn) { this._readyConn.removeEventListener('ready', this._onReady); this._readyConn = null; }
+  }
+
+  updated() {
     if (!this._historyInitialized && this._config?.tile_default === 'history') {
       this._historyInitialized = true;
-      this._setHistoryView(true);
+      this._showHistory = true;
     }
+  }
+
+  // Keep one history/stream subscription for all graphed entities. Resubscribe
+  // only when that set changes, so editing other options in the card editor
+  // doesn't refetch 24h of history on every keystroke.
+  _ensureHistory() {
+    if (!this.isConnected || !this._conn || !this._config) return;
+    if (this._readyConn !== this._conn) {
+      if (this._readyConn) this._readyConn.removeEventListener('ready', this._onReady);
+      // After a websocket reconnect, start a fresh subscription anchored to now
+      // (as HA's frontend does) instead of replaying the old start time.
+      this._onReady = this._onReady || (() => { this._histKey = null; this._ensureHistory(); });
+      this._conn.addEventListener('ready', this._onReady);
+      this._readyConn = this._conn;
+    }
+    const ids = graphEntityIds(this._config);
+    const key = ids.join(',');
+    if (key === this._histKey) return;
+    this._unsubHistory();
+    this._histKey = key;
+    const token = ++this._histToken;
+    this._history = {};
+    if (!ids.length) { this._historyLoaded = true; this._recomputeSeries(); return; }
+    this._historyLoaded = false;
+    const windowStart = () => Date.now() / 1000 - GRAPH_HOURS * 3600;
+    this._conn.subscribeMessage(
+      (msg) => {
+        if (token !== this._histToken) return;
+        this._history = mergeHistory(this._history, msg, windowStart());
+        this._historyLoaded = true;
+        this._recomputeSeries();
+      },
+      {
+        type: 'history/stream',
+        entity_ids: ids,
+        start_time: new Date(windowStart() * 1000).toISOString(),
+        minimal_response: true,
+        significant_changes_only: true,
+        no_attributes: true,
+      },
+      { resubscribe: false },
+    ).then((unsub) => {
+      if (token !== this._histToken) { unsub().catch(() => {}); return; }
+      this._histUnsub = unsub;
+    }).catch((err) => {
+      if (token !== this._histToken) return;
+      console.warn('[air-quality-card] Could not load history for graphs', err);
+      this._historyLoaded = true;
+      this._recomputeSeries();
+    });
+  }
+
+  _unsubHistory() {
+    this._histToken++;
+    const unsub = this._histUnsub;
+    this._histUnsub = null;
+    if (unsub) unsub().catch(() => {});
+  }
+
+  _recomputeSeries() {
+    const end = Date.now() / 1000, start = end - GRAPH_HOURS * 3600;
+    const series = {};
+    for (const [id, states] of Object.entries(this._history || {})) {
+      series[id] = bucketSeries(states, start, end, GRAPH_BUCKETS);
+    }
+    this._series = series;
   }
 
   _stateVal(entityId) {
@@ -424,82 +636,44 @@ class AirQualityCard extends LitElement {
     return '';
   }
 
-  _setupMiniGraphCard() {
-    const mgc = this.shadowRoot?.querySelector('mini-graph-card');
-    if (!mgc) return;
+  // One flat template per graph: nesting html`` inside <svg> would create the
+  // children in the HTML namespace and they wouldn't render (see _renderGauge).
+  _renderTileGraph(t) {
+    if (!this._historyLoaded) return '';
     const cfg = this._config;
+    const values = this._series?.[cfg[t.cfgKey]];
+    const range = values && seriesRange(values);
+    if (!range) return html`<span class="graph-empty">—</span>`;
+    const W = 100, H = 40;
+    const { line, area } = graphPaths(values, W, H, range);
+    const def = THRESHOLDS[t.key];
     const p = palette(this._dark);
-    const entities = [];
-    if (cfg.temperature_entity) entities.push({ entity: cfg.temperature_entity, name: 'Temperature', color: p.temperature });
-    if (cfg.humidity_entity)    entities.push({ entity: cfg.humidity_entity,    name: 'Humidity',    color: p.humidity });
-    if (!entities.length) return;
-    const graphCfg = { entities, hours_to_show: 24, line_width: 2, font_size: 85, height: 80, fill: false,
-      show: { icon: false, name: false, state: false, legend: false, labels: false } };
-    const configure = () => {
-      customElements.upgrade(mgc);
-      try { mgc.setConfig(graphCfg); } catch (_) { mgc.config = graphCfg; }
-      if (this._hass) mgc.hass = this._hass;
-    };
-    if (customElements.get('mini-graph-card')) configure();
-    else customElements.whenDefined('mini-graph-card').then(configure);
+    const g = gradientStops(
+      cfg[`${t.key}_t1`] ?? def?.[0] ?? null,
+      cfg[`${t.key}_t2`] ?? def?.[1] ?? null,
+      cfg[`${t.key}_t3`] ?? def?.[2] ?? null,
+      STATUS_KEYS.map(k => p[k]),
+    );
+    const id = `aqc-${this._uid}-${t.key}`;
+    const y1 = r2(valueToY(g.from, range.lo, range.hi, H)), y2 = r2(valueToY(g.to, range.lo, range.hi, H));
+    const [s0, s1, s2, s3] = g.stops;
+    return html`<svg class="graph" viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${id}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${y1}" y2="${y2}"><stop offset="${s0.offset}" stop-color="${s0.color}"/><stop offset="${s1.offset}" stop-color="${s1.color}"/><stop offset="${s2.offset}" stop-color="${s2.color}"/><stop offset="${s3.offset}" stop-color="${s3.color}"/></linearGradient></defs><path d="${area}" fill="url(#${id})" fill-opacity="0.2" stroke="none"/><path d="${line}" fill="none" stroke="url(#${id})" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   }
 
-  _setupTileMiniGraphCards() {
-    if (!this._config || !this._hass) return;
+  // Temperature and humidity share one scale, as they did with mini-graph-card,
+  // so the two lines stay apart instead of drawing over each other.
+  _renderClimateGraph() {
+    if (!this._historyLoaded) return '';
     const cfg = this._config;
-    const configure = (mgc, mgcCfg) => {
-      customElements.upgrade(mgc);
-      try { mgc.setConfig(mgcCfg); } catch (_) { mgc.config = mgcCfg; }
-      mgc.hass = this._hass;
-    };
-    for (const t of sortedTiles(cfg)) {
-      const wrap = this.shadowRoot?.querySelector(`.mgc-wrap[data-tile-key="${t.key}"]`);
-      if (!wrap) continue;
-      const entityId = cfg[t.cfgKey];
-      if (!entityId) { wrap.innerHTML = ''; delete wrap.dataset.mgcEntity; delete wrap.dataset.mgcFailed; continue; }
-      if (wrap.dataset.mgcFailed) continue;
-      const st = this._hass.states[entityId];
-      if (!st || st.state === 'unavailable' || st.state === 'unknown') {
-        wrap.innerHTML = ''; delete wrap.dataset.mgcEntity; continue;
-      }
-      if (wrap.dataset.mgcEntity === entityId) continue;
-      const def = THRESHOLDS[t.key];
-      const t1 = cfg[`${t.key}_t1`] ?? def?.[0] ?? null;
-      const t2 = cfg[`${t.key}_t2`] ?? def?.[1] ?? null;
-      const t3 = cfg[`${t.key}_t3`] ?? def?.[2] ?? null;
-      const p = palette(this._dark);
-      const color_thresholds = [{ value: 0, color: p[STATUS_KEYS[0]] }];
-      if (t1 !== null) color_thresholds.push({ value: t1, color: p[STATUS_KEYS[1]] });
-      if (t2 !== null) color_thresholds.push({ value: t2, color: p[STATUS_KEYS[2]] });
-      if (t3 !== null) color_thresholds.push({ value: t3, color: p[STATUS_KEYS[3]] });
-      const mgcCfg = {
-        entities: [{ entity: entityId }],
-        hours_to_show: 24,
-        line_width: 2,
-        height: 40,
-        font_size: 75,
-        fill: false,
-        color_thresholds,
-        show: { graph: 'line', icon: false, name: false, state: false, legend: false, labels: false, points: false },
-      };
-      const mgc = document.createElement('mini-graph-card');
-      if (customElements.get('mini-graph-card')) {
-        configure(mgc, mgcCfg);
-      } else {
-        customElements.whenDefined('mini-graph-card').then(() => configure(mgc, mgcCfg));
-      }
-      wrap.dataset.mgcEntity = entityId;
-      wrap.appendChild(mgc);
-      // If mgc hasn't rendered an SVG within 6s (history fetch hung or no data), show — instead
-      setTimeout(() => {
-        if (wrap.dataset.mgcEntity !== entityId) return;
-        if (!mgc.shadowRoot?.querySelector('svg')) {
-          wrap.innerHTML = '';
-          delete wrap.dataset.mgcEntity;
-          wrap.dataset.mgcFailed = 'true';
-        }
-      }, 6000);
-    }
+    const p = palette(this._dark);
+    const W = 100, H = 80;
+    const tv = (cfg.temperature_entity && this._series?.[cfg.temperature_entity]) || [];
+    const hv = (cfg.humidity_entity && this._series?.[cfg.humidity_entity]) || [];
+    const range = seriesRange([...tv, ...hv]);
+    const temp = tv.length ? graphPaths(tv, W, H, range) : { line: '', area: '' };
+    const hum  = hv.length ? graphPaths(hv, W, H, range) : { line: '', area: '' };
+    if (!temp.line && !hum.line) return '';
+    return html`<svg class="graph" viewBox="0 0 100 80" preserveAspectRatio="none" aria-hidden="true"><path d="${hum.area}" fill="${p.humidity}" fill-opacity="0.2" stroke="none"/><path d="${temp.area}" fill="${p.temperature}" fill-opacity="0.2" stroke="none"/><path d="${hum.line}" fill="none" stroke="${p.humidity}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/><path d="${temp.line}" fill="none" stroke="${p.temperature}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   }
 
   _renderGauge(score, color, maxScore = 100) {
@@ -552,8 +726,8 @@ class AirQualityCard extends LitElement {
       valContent = html`${val.toFixed(1)}<span class="tile-unit"> ${unit}</span>`;
     }
     return html`
-      <div class="tile" data-key="${t.key}"
-           @click=${(e) => { e.stopPropagation(); this._setHistoryView(!this._showHistory); }}>
+      <div class="tile${this._showHistory ? ' flipped' : ''}" data-key="${t.key}"
+           @click=${(e) => { e.stopPropagation(); this._showHistory = !this._showHistory; }}>
         <div class="tile-front">
           <div class="tile-lbl">${label}</div>
           <div class="tile-val${val === null ? ' na' : ''}">${valContent}</div>
@@ -562,7 +736,7 @@ class AirQualityCard extends LitElement {
         </div>
         <div class="tile-back">
           <div class="tile-lbl">${label}</div>
-          <div class="mgc-wrap" data-tile-key="${t.key}"></div>
+          <div class="graph-wrap">${this._renderTileGraph(t)}</div>
           ${this._timeAxis()}
         </div>
       </div>
@@ -624,7 +798,7 @@ class AirQualityCard extends LitElement {
                     <span class="climate-val-num">${humV !== null ? `${humV.toFixed(1)} %` : '—'}</span>
                   </div>` : ''}
               </div>` : ''}
-            ${hasGraph ? html`<div class="graph-slot"><mini-graph-card></mini-graph-card></div>` : ''}
+            ${hasGraph ? html`<div class="graph-slot">${this._renderClimateGraph()}</div>` : ''}
           </div>
         </div>` : ''}
         <div class="tiles" style="${cfg.columns ? `grid-template-columns:repeat(${cfg.columns},1fr)` : ''}">
@@ -958,5 +1132,7 @@ customElements.define('air-quality-card-editor', AirQualityCardEditor);
 // Expose module-level exports to the Node test runner. `module` is undefined in
 // the browser ES-module context, so this is a no-op there.
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { watchedEntityIds, hassStatesChanged, layoutFlags, scoreInfo, computeScore, tileStatus, sortedTiles, THRESHOLDS, SCORE_BANDS, AQI_BANDS, TILE_DEFS, CHEMICAL_NAMES, palette };
+  module.exports = { watchedEntityIds, hassStatesChanged, layoutFlags,
+    graphEntityIds, mergeHistory, bucketSeries, seriesRange, valueToY, monotonePath, graphPaths, gradientStops,
+    GRAPH_HOURS, GRAPH_BUCKETS, GRAPH_PAD, scoreInfo, computeScore, tileStatus, sortedTiles, THRESHOLDS, SCORE_BANDS, AQI_BANDS, TILE_DEFS, CHEMICAL_NAMES, palette };
 }

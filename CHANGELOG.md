@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- **No more mini-graph-card dependency.** The temperature/humidity graph and the 24-hour tile graphs are now drawn by the card itself, from Home Assistant's history. They look the same as before (smooth line, soft fill, colour changing at your thresholds). If you installed mini-graph-card only for this card, you can remove it.
+- Temperature and humidity share one scale on the climate graph, as before.
+
+### Fixed
+- Tile graphs now update live. Previously they loaded once and never refreshed, so a dashboard left open showed an old graph.
+- Tile graphs no longer get stuck on "—" when history is slow to load after a restart.
+- Offline periods show as gaps in the graphs instead of being smoothed over.
+- Tiles added after the card loaded now follow the current history/values view when you tap.
+
 ## [1.4.1] - 2026-11-18
 
 ### Fixed
