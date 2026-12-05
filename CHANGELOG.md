@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.5.0] - 2026-12-05
 
 ### Changed
 - **No more mini-graph-card dependency.** The temperature/humidity graph and the 24-hour tile graphs are now drawn by the card itself, from Home Assistant's history. They look like before: a thin, soft line coloured by your thresholds, with a soft fill underneath. If you installed mini-graph-card only for this card, you can remove it.
