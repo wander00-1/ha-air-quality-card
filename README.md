@@ -57,7 +57,7 @@ type: module
 
 ### Graphs and history
 
-The 24-hour graphs need no extra cards. They come from Home Assistant's recorder, so a sensor excluded from the recorder has no graph and its tile shows "—" when flipped. If you installed mini-graph-card only for this card, you can remove it.
+The 24-hour graphs need no extra cards. They come from Home Assistant's recorder, so a sensor excluded from the recorder has no graph and its tile shows "—" when flipped.
 
 ## Configuration
 
