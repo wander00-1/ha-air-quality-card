@@ -554,6 +554,11 @@ class AirQualityCard extends LitElement {
     this._dark = !!hass.themes?.darkMode;
     if (hassStatesChanged(ids, hass, this._hass)) this._hass = hass;
     this._conn = hass.connection;
+    // After an HA restart the websocket reconnects while HA is still starting,
+    // so the first history load can be empty. Reload once HA is fully running.
+    const coreState = hass.config?.state;
+    if (coreState === 'RUNNING' && this._coreState && this._coreState !== 'RUNNING') this._histKey = null;
+    if (coreState) this._coreState = coreState;
     this._ensureHistory();
   }
 
@@ -570,6 +575,7 @@ class AirQualityCard extends LitElement {
     super.disconnectedCallback();
     clearInterval(this._tick);
     this._unsubHistory();
+    this._histRetries = 0;
     this._histKey = null;
     if (this._readyConn) { this._readyConn.removeEventListener('ready', this._onReady); this._readyConn = null; }
   }
@@ -607,6 +613,7 @@ class AirQualityCard extends LitElement {
     this._conn.subscribeMessage(
       (msg) => {
         if (token !== this._histToken) return;
+        this._histRetries = 0;
         this._history = mergeHistory(this._history, msg, windowStart());
         this._historyLoaded = true;
         this._recomputeSeries();
@@ -625,14 +632,24 @@ class AirQualityCard extends LitElement {
       this._histUnsub = unsub;
     }).catch((err) => {
       if (token !== this._histToken) return;
-      console.warn('[air-quality-card] Could not load history for graphs', err);
+      console.warn('[air-quality-card] Could not load history for graphs, will retry', err);
       this._historyLoaded = true;
       this._recomputeSeries();
+      // Usually HA is still starting (history not loaded yet). Try again with
+      // a growing delay: 5s, 10s, 20s, 40s, then every 60s.
+      const delay = Math.min(60, 5 * 2 ** (this._histRetries || 0)) * 1000;
+      this._histRetries = (this._histRetries || 0) + 1;
+      this._histRetry = setTimeout(() => {
+        if (token !== this._histToken) return;
+        this._histKey = null;
+        this._ensureHistory();
+      }, delay);
     });
   }
 
   _unsubHistory() {
     this._histToken++;
+    clearTimeout(this._histRetry);
     const unsub = this._histUnsub;
     this._histUnsub = null;
     if (unsub) unsub().catch(() => {});

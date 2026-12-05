@@ -10,7 +10,7 @@
 
 ### Fixed
 - Tile graphs now update live. Previously they loaded once and never refreshed, so a dashboard left open showed an old graph.
-- Tile graphs no longer get stuck on "—" when history is slow to load after a restart.
+- Graphs come back by themselves after Home Assistant restarts. The card retries if history isn't available yet, and reloads it once Home Assistant has finished starting. Previously tile graphs could get stuck on "—".
 - Offline periods show as gaps in the graphs instead of being smoothed over.
 - Tiles added after the card loaded now follow the current history/values view when you tap.
 
