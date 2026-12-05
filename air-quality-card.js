@@ -719,7 +719,7 @@ class AirQualityCard extends LitElement {
     const temp = tv.length ? graphPaths(tv, W, H, range, GRAPH_PAD, SERIES_XS) : { line: '', area: '' };
     const hum  = hv.length ? graphPaths(hv, W, H, range, GRAPH_PAD, SERIES_XS) : { line: '', area: '' };
     if (!temp.line && !hum.line) return '';
-    return html`<svg class="graph" viewBox="0 0 100 80" preserveAspectRatio="none" aria-hidden="true"><path d="${hum.area}" fill="${p.humidity}" fill-opacity="0.2" stroke="none"/><path d="${temp.area}" fill="${p.temperature}" fill-opacity="0.2" stroke="none"/><path d="${hum.line}" fill="none" stroke="${p.humidity}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/><path d="${temp.line}" fill="none" stroke="${p.temperature}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
+    return html`<svg class="graph" viewBox="0 0 100 80" preserveAspectRatio="none" aria-hidden="true"><path d="${hum.area}" fill="${p.humidity}" fill-opacity="0.2" stroke="none"/><path d="${temp.area}" fill="${p.temperature}" fill-opacity="0.2" stroke="none"/><path d="${hum.line}" fill="none" stroke="${p.humidity}" stroke-width="1.5" stroke-opacity="0.85" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/><path d="${temp.line}" fill="none" stroke="${p.temperature}" stroke-width="1.5" stroke-opacity="0.85" vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   }
 
   _renderGauge(score, color, maxScore = 100) {
